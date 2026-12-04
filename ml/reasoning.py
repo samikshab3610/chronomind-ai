@@ -22,9 +22,9 @@ def _insufficient():
 def answer_from_memories(question, retrieved_memories,
                          min_score=MIN_RELEVANCE_SCORE,
                          min_top_score=MIN_TOP_SCORE):
-    """Answer using ONLY the retrieved memories. Never invents facts.
+    """Answer using ONLY the retrieved memories/document chunks. Never invents facts.
 
-    Returns {"answer": str, "sources": [{"id", "content"}], "mode": str}.
+    Returns {"answer": str, "sources": [{"id", "content", ...}], "mode": str}.
     mode is "extractive_fallback": this version does NOT use an LLM.
     Raises ValueError if the question is blank.
     """
@@ -34,7 +34,6 @@ def answer_from_memories(question, retrieved_memories,
     candidates = [m for m in (retrieved_memories or []) if m.get("content")]
     best_score = max(((m.get("score") or 0.0) for m in candidates), default=0.0)
 
-    # Gate: if even the best memory is a weak match, say we don't know.
     if best_score < min_top_score:
         return _insufficient()
 
@@ -44,18 +43,32 @@ def answer_from_memories(question, retrieved_memories,
     if not evidence:
         return _insufficient()
 
-    # Show in time order when every memory has a date; otherwise best score first.
+    # Time order when every item has a date; otherwise best score first.
     if all(m.get("memory_date") for m in evidence):
         evidence.sort(key=lambda m: m["memory_date"])
 
     lines = []
     for m in evidence:
-        date_part = f" ({m['memory_date']})" if m.get("memory_date") else ""
-        lines.append(f"- [{m['id']}]{date_part} {_shorten(m['content'])}")
+        if m.get("document_name"):
+            page = f", page {m['page']}" if m.get("page") is not None else ""
+            label = f" ({m['document_name']}{page})"
+        elif m.get("memory_date"):
+            label = f" ({m['memory_date']})"
+        else:
+            label = ""
+        lines.append(f"- [{m['id']}]{label} {_shorten(m['content'])}")
 
     answer = (
         "Extractive summary (no LLM used). "
         "These saved memories are related to your question:\n" + "\n".join(lines)
     )
-    sources = [{"id": m["id"], "content": m["content"]} for m in evidence]
+
+    sources = []
+    for m in evidence:
+        source = {"id": m["id"], "content": m["content"]}
+        for key in ("source_type", "document_name", "page"):
+            if m.get(key) is not None:
+                source[key] = m[key]
+        sources.append(source)
+
     return {"answer": answer, "sources": sources, "mode": FALLBACK_MODE}
