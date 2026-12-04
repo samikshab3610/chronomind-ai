@@ -1,7 +1,14 @@
 from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
 from sqlalchemy.sql import func
 
-from app.database import Base
+from backend.app.database import Base
+
+from io import BytesIO
+from fastapi import UploadFile, File
+from pypdf import PdfReader
+from docx import Document as DocxDocument
+
+from ml.chunking import embed_document_chunks
 
 
 class Memory(Base):

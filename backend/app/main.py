@@ -1,26 +1,59 @@
 import json
-from datetime import datetime
-from typing import Optional
+from io import BytesIO
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import (
+    FastAPI,
+    Depends,
+    HTTPException,
+    UploadFile,
+    File
+)
+
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.database import Base, engine, get_db
-from app import models
+from pypdf import PdfReader
+from docx import Document as DocxDocument
+
+from backend.app.database import Base, engine, get_db
+from backend.app import models
+
+from ml.embeddings import embed_text
+from ml.metadata import extract_memory_metadata
+from ml.retrieval import retrieve_memories
+from ml.reasoning import answer_from_memories
+from ml.chunking import embed_document_chunks
 
 
-# Create database tables
+# ==========================================
+# DATABASE SETUP
+# ==========================================
+
 Base.metadata.create_all(bind=engine)
+
+
+# ==========================================
+# LOAD ML MODEL AT STARTUP
+# ==========================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    embed_text("warm up")
+    yield
 
 
 app = FastAPI(
     title="ChronoMind AI Backend",
-    description="Personal memory assistant API: save, search and reason over memories.",
-    version="0.1.0",
+    lifespan=lifespan
 )
-# CORS configuration for frontend development
+
+
+# ==========================================
+# CORS CONFIGURATION
+# ==========================================
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -29,86 +62,121 @@ app.add_middleware(
         "http://localhost:19006",
         "http://127.0.0.1:19006",
     ],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# Request model for creating a memory
+# ==========================================
+# REQUEST MODELS
+# ==========================================
+
 class MemoryCreate(BaseModel):
     content: str = Field(min_length=1)
-    memory_date: Optional[str] = None
-    category: Optional[str] = None
+    memory_date: str | None = None
+    category: str | None = None
     tags: list[str] = Field(default_factory=list)
 
 
-# Response model
-class MemoryResponse(BaseModel):
-    id: int
-    content: str
-    created_at: datetime
-    memory_date: Optional[str]
-    category: Optional[str]
-    tags: list[str]
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1)
+    top_k: int = Field(default=5, ge=1, le=10)
 
 
-# Health response
-class HealthResponse(BaseModel):
-    status: str
+class ReasonRequest(BaseModel):
+    question: str = Field(min_length=1)
+    top_k: int = Field(default=8, ge=1, le=10)
 
 
-# Health API
-@app.get("/health", response_model=HealthResponse, tags=["System"])
-async def health_check() -> HealthResponse:
-    return HealthResponse(status="ok")
+# ==========================================
+# HEALTH API
+# ==========================================
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
-# Save Memory API
-@app.post(
-    "/memories",
-    response_model=MemoryResponse,
-    status_code=status.HTTP_201_CREATED,
-    tags=["Memories"],
-)
+# ==========================================
+# CREATE MEMORY API
+# ==========================================
+
+@app.post("/memories")
 def create_memory(
-    memory: MemoryCreate,
-    db: Session = Depends(get_db),
+    request: MemoryCreate,
+    db: Session = Depends(get_db)
 ):
-    # Remove unnecessary spaces
-    content = memory.content.strip()
+
+    content = request.content.strip()
 
     if not content:
         raise HTTPException(
             status_code=400,
-            detail="Memory content cannot be empty."
+            detail="Content cannot be empty"
         )
 
-    # Create database object
-    new_memory = models.Memory(
-        content=content,
-        memory_date=memory.memory_date,
-        category=memory.category,
-        tags_json=json.dumps(memory.tags),
-    )
+    try:
+        # Extract metadata
+        metadata = extract_memory_metadata(content)
 
-    # Save memory to database
-    db.add(new_memory)
-    db.commit()
-    db.refresh(new_memory)
+        # Generate embedding
+        embedding = embed_text(content)
 
-    # Return saved memory
-    return MemoryResponse(
-        id=new_memory.id,
-        content=new_memory.content,
-        created_at=new_memory.created_at,
-        memory_date=new_memory.memory_date,
-        category=new_memory.category,
-        tags=json.loads(new_memory.tags_json),
-    )
-    # Get All Memories API
-@app.get("/memories", tags=["Memories"])
-def get_memories(db: Session = Depends(get_db)):
+        memory_date = (
+            request.memory_date
+            if request.memory_date is not None
+            else metadata["memory_date"]
+        )
+
+        category = (
+            request.category
+            if request.category is not None
+            else metadata["category"]
+        )
+
+        tags = request.tags or metadata["tags"]
+
+        # Create memory record
+        memory = models.Memory(
+            content=content,
+            memory_date=memory_date,
+            category=category,
+            tags_json=json.dumps(tags),
+            embedding_json=json.dumps(embedding)
+        )
+
+        db.add(memory)
+        db.commit()
+        db.refresh(memory)
+
+        return {
+            "id": memory.id,
+            "content": memory.content,
+            "created_at": memory.created_at,
+            "memory_date": memory.memory_date,
+            "category": memory.category,
+            "tags": tags
+        }
+
+    except Exception:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to save memory."
+        )
+
+
+# ==========================================
+# GET ALL MEMORIES API
+# ==========================================
+
+@app.get("/memories")
+def get_memories(
+    db: Session = Depends(get_db)
+):
+
     memories = (
         db.query(models.Memory)
         .order_by(models.Memory.created_at.desc())
@@ -123,92 +191,299 @@ def get_memories(db: Session = Depends(get_db)):
                 "created_at": memory.created_at,
                 "memory_date": memory.memory_date,
                 "category": memory.category,
-                "tags": json.loads(memory.tags_json or "[]"),
+                "tags": json.loads(
+                    memory.tags_json or "[]"
+                )
             }
             for memory in memories
         ]
     }
-    # Search request model
-class SearchRequest(BaseModel):
-    query: str = Field(min_length=1)
-    top_k: int = Field(default=5, ge=1, le=10)
 
 
-# Memory Search API
-@app.post("/search", tags=["Search"])
-def search_memories(
-    request: SearchRequest,
-    db: Session = Depends(get_db),
-):
-    query_words = set(request.query.lower().split())
+# ==========================================
+# GET ALL SEARCHABLE DATA
+# MEMORIES + DOCUMENT CHUNKS
+# ==========================================
 
+def get_all_searchable_data(db: Session):
+
+    searchable_data = []
+
+    # Get saved memories
     memories = db.query(models.Memory).all()
 
-    results = []
-
     for memory in memories:
-        content_words = set(memory.content.lower().split())
 
-        matching_words = query_words.intersection(content_words)
-
-        if matching_words:
-            score = len(matching_words) / len(query_words)
-
-            results.append({
-                "id": memory.id,
-                "content": memory.content,
-                "score": round(score, 2),
-                "memory_date": memory.memory_date
-            })
-
-    results.sort(key=lambda item: item["score"], reverse=True)
-
-    return {
-        "results": results[:request.top_k]
-    }
-    # Reasoning request model
-class ReasonRequest(BaseModel):
-    question: str = Field(min_length=1)
-    top_k: int = Field(default=8, ge=1, le=10)
-
-
-# AI Reasoning API
-@app.post("/reason", tags=["Reasoning"])
-def reason_over_memories(
-    request: ReasonRequest,
-    db: Session = Depends(get_db),
-):
-    # Get saved memories
-    memories = (
-        db.query(models.Memory)
-        .order_by(models.Memory.created_at.desc())
-        .limit(request.top_k)
-        .all()
-    )
-
-    if not memories:
-        return {
-            "answer": "I could not find any saved memories to answer this question.",
-            "sources": [],
-            "mode": "extractive_fallback"
-        }
-
-    # Prepare source memories
-    sources = [
-        {
+        searchable_data.append({
             "id": memory.id,
-            "content": memory.content
-        }
-        for memory in memories
-    ]
+            "content": memory.content,
+            "embedding_json": memory.embedding_json,
+            "memory_date": memory.memory_date,
+            "category": memory.category,
+            "tags": json.loads(
+                memory.tags_json or "[]"
+            ),
+            "source_type": "memory"
+        })
 
-    # Basic extractive fallback
-    answer = "Based on your saved memories: " + " ".join(
-        memory.content for memory in memories
+    # Get uploaded document chunks
+    document_chunks = (
+        db.query(models.DocumentChunk).all()
     )
 
-    return {
-        "answer": answer,
-        "sources": sources,
-        "mode": "extractive_fallback"
-    }
+    for chunk in document_chunks:
+
+        searchable_data.append({
+            "id": chunk.id,
+            "content": chunk.content,
+            "embedding_json": chunk.embedding_json,
+            "source_type": "document",
+            "document_id": chunk.document_id,
+            "document_name": chunk.document_name,
+            "page": chunk.page
+        })
+
+    return searchable_data
+
+
+# ==========================================
+# SEMANTIC MEMORY SEARCH API
+# ==========================================
+
+@app.post("/search")
+def search_memories(
+    request: SearchRequest,
+    db: Session = Depends(get_db)
+):
+
+    memory_data = get_all_searchable_data(db)
+
+    try:
+
+        results = retrieve_memories(
+            request.query,
+            memory_data,
+            request.top_k
+        )
+
+        return {
+            "results": results
+        }
+
+    except ValueError as e:
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+
+# ==========================================
+# MEMORY REASONING API
+# ==========================================
+
+@app.post("/reason")
+def reason_about_memories(
+    request: ReasonRequest,
+    db: Session = Depends(get_db)
+):
+
+    memory_data = get_all_searchable_data(db)
+
+    try:
+
+        retrieved = retrieve_memories(
+            request.question,
+            memory_data,
+            request.top_k
+        )
+
+        answer = answer_from_memories(
+            request.question,
+            retrieved
+        )
+
+        return answer
+
+    except ValueError as e:
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+
+# ==========================================
+# DOCUMENT UPLOAD API
+# SUPPORTS PDF, DOCX AND TXT
+# ==========================================
+
+@app.post("/documents/upload")
+async def upload_document(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+
+    filename = file.filename or ""
+
+    extension = filename.lower().rsplit(".", 1)[-1]
+
+    if extension not in ["pdf", "docx", "txt"]:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF, DOCX and TXT files are supported."
+        )
+
+    try:
+
+        file_content = await file.read()
+
+        if not file_content:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file is empty."
+            )
+
+        # ----------------------------------
+        # EXTRACT TEXT FROM PDF
+        # ----------------------------------
+
+        if extension == "pdf":
+
+            pdf = PdfReader(
+                BytesIO(file_content)
+            )
+
+            pages = [
+                {
+                    "page": page_number,
+                    "text": page.extract_text() or ""
+                }
+                for page_number, page in enumerate(
+                    pdf.pages,
+                    start=1
+                )
+            ]
+
+        # ----------------------------------
+        # EXTRACT TEXT FROM DOCX
+        # ----------------------------------
+
+        elif extension == "docx":
+
+            document = DocxDocument(
+                BytesIO(file_content)
+            )
+
+            text = "\n".join(
+                paragraph.text
+                for paragraph in document.paragraphs
+            )
+
+            pages = text
+
+        # ----------------------------------
+        # EXTRACT TEXT FROM TXT
+        # ----------------------------------
+
+        else:
+
+            text = file_content.decode("utf-8-sig")
+
+            pages = text
+
+        # ----------------------------------
+        # CHECK EXTRACTED TEXT
+        # ----------------------------------
+
+        if isinstance(pages, list):
+
+            has_text = any(
+                page["text"].strip()
+                for page in pages
+            )
+
+        else:
+
+            has_text = bool(pages.strip())
+
+        if not has_text:
+
+            raise HTTPException(
+                status_code=400,
+                detail="No readable text found in the document."
+            )
+
+        # ----------------------------------
+        # CREATE DOCUMENT RECORD
+        # ----------------------------------
+
+        new_document = models.Document(
+            document_name=filename,
+            file_type=extension
+        )
+
+        db.add(new_document)
+
+        # Get document ID without committing yet
+        db.flush()
+
+        # ----------------------------------
+        # GENERATE CHUNKS AND EMBEDDINGS
+        # USING SAMIKSHA'S ML CODE
+        # ----------------------------------
+
+        chunks = embed_document_chunks(
+            new_document.id,
+            filename,
+            pages
+        )
+
+        # ----------------------------------
+        # SAVE DOCUMENT CHUNKS IN DATABASE
+        # ----------------------------------
+
+        for chunk in chunks:
+
+            document_chunk = models.DocumentChunk(
+                id=chunk["id"],
+                document_id=new_document.id,
+                content=chunk["content"],
+                embedding_json=json.dumps(
+                    chunk["embedding"]
+                ),
+                source_type="document",
+                document_name=filename,
+                page=chunk["page"]
+            )
+
+            db.add(document_chunk)
+
+        # Save document and chunks together
+        db.commit()
+
+        return {
+            "message": "Document uploaded successfully",
+            "document_id": new_document.id,
+            "document_name": filename,
+            "total_chunks": len(chunks)
+        }
+
+    except HTTPException:
+
+        db.rollback()
+        raise
+
+    except Exception:
+
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Document processing failed."
+        )
+
+    finally:
+
+        await file.close()
