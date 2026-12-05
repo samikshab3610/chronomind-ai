@@ -10,16 +10,34 @@ import {
   StatusBar,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import { searchMemories } from '../services/api';
 
 export default function SearchScreen() {
   const router = useRouter();
-  const [query, setQuery] = useState('');
-  const [searched, setSearched] = useState(false);
 
-  const searchMemories = () => {
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState([]);
+  const [searched, setSearched] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  const searchMemoriesHandler = async () => {
     if (!query.trim()) return;
 
-    setSearched(true);
+    setLoading(true);
+    setError('');
+    setSearched(false);
+    setResults([]);
+
+    try {
+      const data = await searchMemories(query.trim(), 5);
+      setResults(data.results || []);
+      setSearched(true);
+    } catch (err) {
+      setError(err.message || 'Unable to connect to backend.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -54,21 +72,68 @@ export default function SearchScreen() {
 
           <TouchableOpacity
             style={styles.searchButton}
-            onPress={searchMemories}
+            onPress={searchMemoriesHandler}
+            disabled={loading}
           >
-            <Text style={styles.searchButtonText}>Search Memories</Text>
+            <Text style={styles.searchButtonText}>
+              {loading ? 'Searching...' : 'Search Memories'}
+            </Text>
           </TouchableOpacity>
         </View>
 
-        {searched && (
+        {loading && (
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>Search UI is ready</Text>
             <Text style={styles.emptyText}>
-              Your search query is: {query}
+              Searching your memories...
             </Text>
-            <Text style={styles.emptyText}>
-              Connect the backend to retrieve semantically related memories.
-            </Text>
+          </View>
+        )}
+
+        {!!error && (
+          <View style={styles.emptyCard}>
+            <Text style={styles.errorText}>Search Failed</Text>
+            <Text style={styles.emptyText}>{error}</Text>
+          </View>
+        )}
+
+        {searched && (
+          <View>
+            <Text style={styles.sectionTitle}>Search Results</Text>
+
+            {results.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Text style={styles.emptyTitle}>
+                  No relevant memories found
+                </Text>
+                <Text style={styles.emptyText}>
+                  Try a different search question.
+                </Text>
+              </View>
+            ) : (
+              results.map((item, index) => (
+                <View key={`${item.source_type}-${item.id}-${index}`} style={styles.resultCard}>
+                  <Text style={styles.resultCategory}>
+                    {item.source_type === 'document'
+                      ? item.document_name || 'Document'
+                      : item.category || 'Saved Memory'}
+                  </Text>
+
+                  <Text style={styles.resultContent}>
+                    {item.content}
+                  </Text>
+
+                  <Text style={styles.resultScore}>
+                    Similarity Score: {item.score}
+                  </Text>
+
+                  {!!item.memory_date && (
+                    <Text style={styles.resultDate}>
+                      Date: {item.memory_date}
+                    </Text>
+                  )}
+                </View>
+              ))
+            )}
           </View>
         )}
       </ScrollView>
@@ -143,6 +208,13 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: 'bold',
   },
+  sectionTitle: {
+    color: '#FFFFFF',
+    fontSize: 20,
+    fontWeight: 'bold',
+    marginTop: 30,
+    marginBottom: 15,
+  },
   emptyCard: {
     backgroundColor: '#111D33',
     padding: 20,
@@ -161,6 +233,40 @@ const styles = StyleSheet.create({
     color: '#C4D1E8',
     fontSize: 13,
     lineHeight: 21,
-    marginBottom: 8,
+  },
+  errorText: {
+    color: '#FF7777',
+    fontSize: 16,
+    fontWeight: 'bold',
+    marginBottom: 10,
+  },
+  resultCard: {
+    backgroundColor: '#111D33',
+    padding: 16,
+    borderRadius: 14,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#233858',
+  },
+  resultCategory: {
+    color: '#42B7FF',
+    fontSize: 12,
+    fontWeight: 'bold',
+    marginBottom: 10,
+  },
+  resultContent: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    lineHeight: 22,
+  },
+  resultScore: {
+    color: '#A9C7FF',
+    fontSize: 12,
+    marginTop: 12,
+  },
+  resultDate: {
+    color: '#8998B3',
+    fontSize: 11,
+    marginTop: 8,
   },
 });

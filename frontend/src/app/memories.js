@@ -1,5 +1,5 @@
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,7 @@ import {
   Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import { getMemories, createMemory } from '../services/api';
 
 const categories = ['Learning', 'Work', 'Personal', 'Projects'];
 
@@ -21,25 +22,59 @@ export default function MemoriesScreen() {
   const [category, setCategory] = useState('Learning');
   const [memories, setMemories] = useState([]);
   const [tags, setTags] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
 
-  const saveMemory = () => {
+  // Load memories from backend when screen opens
+  useEffect(() => {
+    loadMemories();
+  }, []);
+
+  const loadMemories = async () => {
+    setLoading(true);
+
+    try {
+      const data = await getMemories();
+      setMemories(data.items || []);
+    } catch (error) {
+      Alert.alert('Error', error.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Save memory to backend
+  const saveMemory = async () => {
     if (!content.trim()) {
       Alert.alert('Missing memory', 'Please enter your memory first.');
       return;
     }
 
+    setSaving(true);
+
     const newMemory = {
-      id: Date.now().toString(),
       content: content.trim(),
-      category,
-      date: new Date().toLocaleDateString(),
+      memory_date: new Date().toISOString().slice(0, 10),
+      category: category,
       tags: tags.split(',').map(tag => tag.trim()).filter(Boolean),
     };
 
-    setMemories(previous => [newMemory, ...previous]);
-    setContent('');
-    setTags('');
-    Alert.alert('Success', 'Your memory has been saved.');
+    try {
+      await createMemory(newMemory);
+
+      setContent('');
+      setTags('');
+
+      Alert.alert('Success', 'Your memory has been saved.');
+
+      // Refresh saved memories from backend
+      await loadMemories();
+
+    } catch (error) {
+      Alert.alert('Save Failed', error.message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -73,7 +108,6 @@ export default function MemoriesScreen() {
 
           <Text style={styles.label}>Category</Text>
 
-
           <View style={styles.categoryContainer}>
             {categories.map(item => (
               <TouchableOpacity
@@ -98,13 +132,13 @@ export default function MemoriesScreen() {
 
           <Text style={styles.label}>Tags</Text>
 
-<TextInput
-  style={styles.tagInput}
-  placeholder="Enter tags separated by commas"
-  placeholderTextColor="#77839B"
-  value={tags}
-  onChangeText={setTags}
-/>
+          <TextInput
+            style={styles.tagInput}
+            placeholder="Enter tags separated by commas"
+            placeholderTextColor="#77839B"
+            value={tags}
+            onChangeText={setTags}
+          />
 
           <Text style={styles.dateText}>
             Date: {new Date().toISOString().slice(0, 10)}
@@ -113,14 +147,21 @@ export default function MemoriesScreen() {
           <TouchableOpacity
             style={styles.saveButton}
             onPress={saveMemory}
+            disabled={saving}
           >
-            <Text style={styles.saveButtonText}>Save Memory</Text>
+            <Text style={styles.saveButtonText}>
+              {saving ? 'Saving...' : 'Save Memory'}
+            </Text>
           </TouchableOpacity>
         </View>
 
         <Text style={styles.sectionTitle}>Saved Memories</Text>
 
-        {memories.length === 0 ? (
+        {loading ? (
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyText}>Loading memories...</Text>
+          </View>
+        ) : memories.length === 0 ? (
           <View style={styles.emptyCard}>
             <Text style={styles.emptyText}>
               No memories saved yet.
@@ -133,17 +174,22 @@ export default function MemoriesScreen() {
           memories.map(item => (
             <View key={item.id} style={styles.memoryCard}>
               <Text style={styles.memoryCategory}>
-                {item.category}
+                {item.category || 'General'}
               </Text>
+
               <Text style={styles.memoryContent}>
                 {item.content}
               </Text>
-              {item.tags.length > 0 && (
-  <Text style={styles.memoryTags}>
-    Tags: {item.tags.join(', ')}
-  </Text>
-)}
-              <Text style={styles.memoryDate}>{item.date}</Text>
+
+              {item.tags?.length > 0 && (
+                <Text style={styles.memoryTags}>
+                  Tags: {item.tags.join(', ')}
+                </Text>
+              )}
+
+              <Text style={styles.memoryDate}>
+                {item.memory_date || item.created_at?.slice(0, 10) || ''}
+              </Text>
             </View>
           ))
         )}
@@ -301,19 +347,18 @@ const styles = StyleSheet.create({
     marginTop: 12,
   },
   tagInput: {
-  backgroundColor: '#0A1428',
-  borderRadius: 12,
-  borderWidth: 1,
-  borderColor: '#2B4267',
-  padding: 14,
-  color: '#FFFFFF',
-  fontSize: 14,
-  marginBottom: 18,
-},
-
-memoryTags: {
-  color: '#42B7FF',
-  fontSize: 12,
-  marginTop: 10,
-},
+    backgroundColor: '#0A1428',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#2B4267',
+    padding: 14,
+    color: '#FFFFFF',
+    fontSize: 14,
+    marginBottom: 18,
+  },
+  memoryTags: {
+    color: '#42B7FF',
+    fontSize: 12,
+    marginTop: 10,
+  },
 });
